@@ -1,11 +1,14 @@
+import crypto from 'crypto';
 import { and, asc, desc, eq, ilike, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   birthdays,
+  birthdaySubmissions,
   guildConfigs,
   notificationDeliveries,
   serviceLogs,
   type BirthdayRecord,
+  type BirthdaySubmissionRecord,
   type GuildConfigRecord,
   type NotificationDeliveryRecord,
   type ServiceLogRecord,
@@ -55,6 +58,8 @@ export interface UpdateGuildInput {
   upcomingTemplate?: string;
   mentionEveryone?: boolean;
   isActive?: boolean;
+  submissionEnabled?: boolean;
+  requireApproval?: boolean;
 }
 
 export interface UpsertBirthdayInput {
@@ -66,7 +71,11 @@ export interface UpsertBirthdayInput {
   birthYear?: number | null;
   timezoneOffset: number;
   notes?: string | null;
-  source?: 'dashboard' | 'slash_command' | 'bulk_import';
+  source?: 'dashboard' | 'slash_command' | 'bulk_import' | 'web_form' | 'discord_modal';
+}
+
+export function generateSubmissionSlug(): string {
+  return crypto.randomBytes(12).toString('base64url');
 }
 
 export async function invalidateGuildCaches(ownerUid: string, guildConfigId?: number): Promise<void> {
@@ -79,11 +88,28 @@ export async function invalidateGuildCaches(ownerUid: string, guildConfigId?: nu
 export async function listGuildsForOwner(ownerUid: string): Promise<GuildConfigRecord[]> {
   try {
     return await cacheService.getOrSet(guildListCacheKey(ownerUid), CACHE_TTL_SECONDS, async () => {
-      return await db
+      const rows = await db
         .select()
         .from(guildConfigs)
         .where(eq(guildConfigs.ownerUid, ownerUid))
         .orderBy(asc(guildConfigs.id));
+
+      // Lazily backfill a high-entropy submission slug for existing guilds created before this feature
+      const hydrated: GuildConfigRecord[] = [];
+      for (const row of rows) {
+        if (!row.submissionSlug) {
+          const slug = generateSubmissionSlug();
+          const updated = await db
+            .update(guildConfigs)
+            .set({ submissionSlug: slug, updatedAt: new Date() })
+            .where(eq(guildConfigs.id, row.id))
+            .returning();
+          hydrated.push(updated[0] ?? { ...row, submissionSlug: slug });
+        } else {
+          hydrated.push(row);
+        }
+      }
+      return hydrated;
     });
   } catch (error) {
     await logger.error('database', 'list_guilds_failed', 'Failed to list guild configurations', {
@@ -178,6 +204,9 @@ export async function createGuildConfig(input: CreateGuildInput): Promise<GuildC
           'Upcoming birthday alert: {username} celebrates in {days} day(s) on {date}.',
         mentionEveryone: input.mentionEveryone ?? false,
         isActive: input.isActive ?? true,
+        submissionSlug: generateSubmissionSlug(),
+        submissionEnabled: true,
+        requireApproval: false,
       })
       .returning();
 
@@ -234,6 +263,12 @@ export async function updateGuildConfig(
     }
     if (input.mentionEveryone !== undefined) updatePayload.mentionEveryone = input.mentionEveryone;
     if (input.isActive !== undefined) updatePayload.isActive = input.isActive;
+    if (input.submissionEnabled !== undefined) {
+      updatePayload.submissionEnabled = input.submissionEnabled;
+    }
+    if (input.requireApproval !== undefined) {
+      updatePayload.requireApproval = input.requireApproval;
+    }
 
     const rows = await db
       .update(guildConfigs)
@@ -743,5 +778,171 @@ export async function listServiceLogsForOwner(
   } catch (error) {
     console.error('Database query failed in listServiceLogsForOwner:', error);
     throw new Error('Unable to load service logs.', { cause: error });
+  }
+}
+
+export async function rotateGuildSubmissionSlug(
+  ownerUid: string,
+  guildConfigId: number
+): Promise<GuildConfigRecord | null> {
+  try {
+    const newSlug = generateSubmissionSlug();
+    const rows = await db
+      .update(guildConfigs)
+      .set({ submissionSlug: newSlug, updatedAt: new Date() })
+      .where(and(eq(guildConfigs.id, guildConfigId), eq(guildConfigs.ownerUid, ownerUid)))
+      .returning();
+
+    const updated = rows[0] ?? null;
+    if (updated) {
+      await invalidateGuildCaches(ownerUid, guildConfigId);
+    }
+    return updated;
+  } catch (error) {
+    await logger.error('database', 'rotate_submission_slug_failed', 'Failed to rotate submission link', {
+      ownerUid,
+      metadata: { guildConfigId, error },
+    });
+    throw new Error('Unable to rotate shareable submission link.', { cause: error });
+  }
+}
+
+export async function findGuildBySubmissionSlug(slug: string): Promise<GuildConfigRecord | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(guildConfigs)
+      .where(and(eq(guildConfigs.submissionSlug, slug), eq(guildConfigs.submissionEnabled, true)))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    await logger.error('database', 'find_guild_by_slug_failed', 'Submission link lookup failed', {
+      metadata: { error },
+    });
+    throw new Error('Unable to load submission form.', { cause: error });
+  }
+}
+
+export async function createBirthdaySubmission(input: {
+  guildConfigId: number;
+  username: string;
+  discordUserId?: string | null;
+  birthMonth: number;
+  birthDay: number;
+  birthYear?: number | null;
+  timezoneOffset: number;
+  notes?: string | null;
+}): Promise<BirthdaySubmissionRecord> {
+  try {
+    const cleaned = cleanUsername(input.username);
+    const normalized = normalizeUsername(cleaned);
+    const tzLabel = formatTimezoneOffset(input.timezoneOffset);
+
+    const rows = await db
+      .insert(birthdaySubmissions)
+      .values({
+        guildConfigId: input.guildConfigId,
+        discordUserId: input.discordUserId?.trim() || null,
+        username: cleaned,
+        normalizedUsername: normalized,
+        birthMonth: input.birthMonth,
+        birthDay: input.birthDay,
+        birthYear: input.birthYear ?? null,
+        timezoneOffset: input.timezoneOffset,
+        timezoneLabel: tzLabel,
+        notes: input.notes?.trim() || null,
+        status: 'pending',
+      })
+      .returning();
+
+    return rows[0];
+  } catch (error) {
+    await logger.error('database', 'create_submission_failed', 'Failed to save member submission', {
+      metadata: { guildConfigId: input.guildConfigId, error },
+    });
+    throw new Error('Unable to save birthday submission.', { cause: error });
+  }
+}
+
+export async function listSubmissionsForGuild(
+  guildConfigId: number,
+  status?: 'pending' | 'approved' | 'rejected'
+): Promise<BirthdaySubmissionRecord[]> {
+  try {
+    const condition = status
+      ? and(eq(birthdaySubmissions.guildConfigId, guildConfigId), eq(birthdaySubmissions.status, status))
+      : eq(birthdaySubmissions.guildConfigId, guildConfigId);
+
+    return await db
+      .select()
+      .from(birthdaySubmissions)
+      .where(condition)
+      .orderBy(desc(birthdaySubmissions.submittedAt))
+      .limit(100);
+  } catch (error) {
+    await logger.error('database', 'list_submissions_failed', 'Failed to list member submissions', {
+      metadata: { guildConfigId, error },
+    });
+    throw new Error('Unable to load pending submissions.', { cause: error });
+  }
+}
+
+export async function reviewBirthdaySubmission(
+  ownerUid: string,
+  guildConfigId: number,
+  submissionId: number,
+  decision: 'approve' | 'reject'
+): Promise<{ submission: BirthdaySubmissionRecord; birthday?: BirthdayRecord } | null> {
+  try {
+    const existingRows = await db
+      .select()
+      .from(birthdaySubmissions)
+      .where(
+        and(
+          eq(birthdaySubmissions.id, submissionId),
+          eq(birthdaySubmissions.guildConfigId, guildConfigId)
+        )
+      )
+      .limit(1);
+
+    const submission = existingRows[0];
+    if (!submission) {
+      return null;
+    }
+
+    let birthday: BirthdayRecord | undefined;
+    if (decision === 'approve') {
+      birthday = await upsertBirthday(ownerUid, {
+        guildConfigId,
+        username: submission.username,
+        discordUserId: submission.discordUserId,
+        birthMonth: submission.birthMonth,
+        birthDay: submission.birthDay,
+        birthYear: submission.birthYear,
+        timezoneOffset: submission.timezoneOffset,
+        notes: submission.notes,
+        source: 'web_form',
+      });
+    }
+
+    const updatedRows = await db
+      .update(birthdaySubmissions)
+      .set({
+        status: decision === 'approve' ? 'approved' : 'rejected',
+        reviewedAt: new Date(),
+      })
+      .where(eq(birthdaySubmissions.id, submissionId))
+      .returning();
+
+    return {
+      submission: updatedRows[0],
+      birthday,
+    };
+  } catch (error) {
+    await logger.error('database', 'review_submission_failed', 'Failed to review member submission', {
+      ownerUid,
+      metadata: { guildConfigId, submissionId, decision, error },
+    });
+    throw new Error('Unable to process submission review.', { cause: error });
   }
 }

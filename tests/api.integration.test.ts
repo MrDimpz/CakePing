@@ -31,6 +31,13 @@ describe('Discord slash command parser', () => {
     });
   });
 
+  it('parses /birthday panel for posting the interactive button card', () => {
+    expect(parseSlashCommandInput('/birthday panel')).toEqual({
+      subcommand: 'panel',
+      args: {},
+    });
+  });
+
   it('rejects non-/birthday commands', () => {
     expect(parseSlashCommandInput('/other command')).toBeNull();
   });
@@ -115,5 +122,50 @@ describe('Express REST API integration tests', () => {
       .send({ command: '/unknown test' });
     expect(badSlashRes.status).toBe(400);
     expect(badSlashRes.body.error).toMatch(/\/birthday/i);
+  });
+
+  it('validates public shareable submission endpoints and enforces auth on admin intake routes', async () => {
+    // Malformed slugs rejected with 404 before DB lookup
+    const badSlugGet = await request(app).get('/api/submit/bad!slug');
+    expect(badSlugGet.status).toBe(404);
+
+    const badSlugPost = await request(app)
+      .post('/api/submit/bad!slug')
+      .send({ username: 'member1', birthMonth: 4, birthDay: 15, timezoneOffset: 0 });
+    expect(badSlugPost.status).toBe(404);
+
+    // Invalid calendar date on public form rejected with 400
+    const badDatePublic = await request(app)
+      .post('/api/submit/validSlug123456')
+      .send({ username: 'member1', birthMonth: 2, birthDay: 30, timezoneOffset: 0 });
+    expect(badDatePublic.status).toBe(400);
+    expect(badDatePublic.body.error).toMatch(/Invalid calendar date/i);
+
+    // Admin self-service endpoints must require authentication
+    const unauthSubmissions = await request(app).get('/api/guilds/1/submissions');
+    expect(unauthSubmissions.status).toBe(401);
+
+    const unauthRotate = await request(app).post('/api/guilds/1/submission-link/rotate');
+    expect(unauthRotate.status).toBe(401);
+
+    const unauthPanel = await request(app).post('/api/guilds/1/discord-panel');
+    expect(unauthPanel.status).toBe(401);
+
+    const unauthModalTest = await request(app)
+      .post('/api/guilds/1/discord-modal-test')
+      .send({ username: 'member1', dateInput: '1998-04-15' });
+    expect(unauthModalTest.status).toBe(401);
+
+    // Authenticated modal test with missing required dateInput returns 400
+    const session = issueJwtSession({
+      uid: 'intake_validator_uid',
+      email: 'intake@example.com',
+      role: 'admin',
+    });
+    const invalidModalPayload = await request(app)
+      .post('/api/guilds/1/discord-modal-test')
+      .set('Authorization', `Bearer ${session.token}`)
+      .send({ username: 'member1', dateInput: '' });
+    expect(invalidModalPayload.status).toBe(400);
   });
 });

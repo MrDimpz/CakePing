@@ -388,7 +388,11 @@ export function ScheduleView({
                       ? 'Bulk collate'
                       : entry.source === 'slash_command'
                         ? 'Slash command'
-                        : 'Dashboard';
+                        : entry.source === 'web_form'
+                          ? 'Web form'
+                          : entry.source === 'discord_modal'
+                            ? 'Discord modal'
+                            : 'Dashboard';
 
                   return (
                     <tr

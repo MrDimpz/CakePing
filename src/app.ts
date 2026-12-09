@@ -4,15 +4,20 @@ import { adminAuth } from './lib/firebase-admin.ts';
 import { getOrCreateUser } from './db/users.ts';
 import {
   bulkCollateBirthdays,
+  createBirthdaySubmission,
   createGuildConfig,
   deleteBirthdayById,
   deleteGuildConfig,
   ensureStarterGuildForOwner,
+  findGuildBySubmissionSlug,
   getGuildForOwner,
   listBirthdaysForGuild,
   listDeliveriesForGuild,
   listGuildsForOwner,
   listServiceLogsForOwner,
+  listSubmissionsForGuild,
+  reviewBirthdaySubmission,
+  rotateGuildSubmissionSlug,
   updateBirthdayById,
   updateGuildConfig,
   upsertBirthday,
@@ -20,6 +25,7 @@ import {
 import { requireAuth, type AuthRequest } from './middleware/auth.ts';
 import {
   computeBirthdaySchedule,
+  formatBirthdayDisplay,
   isValidBirthdayDate,
   parseBirthdayBatch,
   parseTimezoneOffset,
@@ -30,6 +36,8 @@ import {
   executeSlashCommand,
   getDiscordBotStatus,
   parseSlashCommandInput,
+  postBirthdayPanelToChannel,
+  processDiscordModalSubmission,
   SLASH_COMMAND_SPECS,
 } from './services/discordBot.ts';
 import { issueJwtSession, revokeJwtSession } from './services/jwtSession.ts';
@@ -50,6 +58,8 @@ const createGuildSchema = z.object({
   upcomingTemplate: z.string().trim().min(4).max(500).optional(),
   mentionEveryone: z.boolean().optional(),
   isActive: z.boolean().optional(),
+  submissionEnabled: z.boolean().optional(),
+  requireApproval: z.boolean().optional(),
 });
 
 const updateGuildSchema = createGuildSchema.partial().omit({ guildId: true });
@@ -57,7 +67,12 @@ const updateGuildSchema = createGuildSchema.partial().omit({ guildId: true });
 const birthdayInputSchema = z
   .object({
     username: z.string().trim().min(1).max(64),
-    discordUserId: z.string().trim().max(32).optional().nullable(),
+    discordUserId: z
+      .string()
+      .trim()
+      .regex(/^(\d{15,22})?$/, 'Discord User ID must be 15–22 digits.')
+      .optional()
+      .nullable(),
     birthMonth: z.number().int().min(1).max(12),
     birthDay: z.number().int().min(1).max(31),
     birthYear: z.number().int().min(1900).max(2100).optional().nullable(),
@@ -78,6 +93,44 @@ const collateRequestSchema = z.object({
 const slashCommandRequestSchema = z.object({
   command: z.string().trim().min(3).max(2000),
 });
+
+const discordModalTestSchema = z.object({
+  username: z.string().trim().min(1).max(64),
+  discordUserId: z
+    .string()
+    .trim()
+    .regex(/^(\d{15,22})?$/, 'Discord User ID must be 15–22 digits.')
+    .optional()
+    .nullable(),
+  dateInput: z.string().trim().min(1).max(40),
+  timezoneInput: z.string().trim().max(32).optional().nullable(),
+  notes: z.string().trim().max(160).optional().nullable(),
+});
+
+const reviewSubmissionSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+});
+
+const SUBMISSION_SLUG_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+const PUBLIC_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const PUBLIC_RATE_LIMIT_MAX = 15;
+const publicSubmissionBuckets = new Map<string, number[]>();
+
+function isPublicSubmitRateLimited(key: string): boolean {
+  const now = Date.now();
+  const windowStart = now - PUBLIC_RATE_LIMIT_WINDOW_MS;
+  const timestamps = (publicSubmissionBuckets.get(key) ?? []).filter((t) => t > windowStart);
+  if (timestamps.length >= PUBLIC_RATE_LIMIT_MAX) {
+    publicSubmissionBuckets.set(key, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  publicSubmissionBuckets.set(key, timestamps);
+  if (publicSubmissionBuckets.size > 5000) {
+    publicSubmissionBuckets.clear();
+  }
+  return false;
+}
 
 function parsePositiveInt(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
@@ -714,6 +767,322 @@ export function createApp() {
       } catch (error) {
         res.status(500).json({
           error: error instanceof Error ? error.message : 'Unable to execute slash command.',
+        });
+      }
+    }
+  );
+
+  // Public member birthday submission form metadata (strictly minimal, no private guild IDs or member lists)
+  app.get('/api/submit/:slug', async (req: Request, res: Response) => {
+    const slug = String(req.params.slug || '').trim();
+    if (!SUBMISSION_SLUG_PATTERN.test(slug)) {
+      res.status(404).json({ error: 'This birthday submission link is invalid or disabled.' });
+      return;
+    }
+
+    try {
+      const guild = await findGuildBySubmissionSlug(slug);
+      if (!guild) {
+        res.status(404).json({ error: 'This birthday submission link is invalid or disabled.' });
+        return;
+      }
+
+      res.json({
+        guildName: guild.guildName,
+        defaultTimezoneOffset: guild.defaultTimezoneOffset,
+        defaultTimezoneLabel: guild.defaultTimezoneLabel,
+        requireApproval: guild.requireApproval,
+        timezones: TIMEZONE_OPTIONS,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Unable to load submission form.',
+      });
+    }
+  });
+
+  // Public member birthday submission handler (rate-limited + validated)
+  app.post('/api/submit/:slug', async (req: Request, res: Response) => {
+    const slug = String(req.params.slug || '').trim();
+    if (!SUBMISSION_SLUG_PATTERN.test(slug)) {
+      res.status(404).json({ error: 'This birthday submission link is invalid or disabled.' });
+      return;
+    }
+
+    const clientIp = req.ip || 'unknown';
+    if (isPublicSubmitRateLimited(`${clientIp}:${slug}`)) {
+      res.status(429).json({ error: 'Too many submissions from this address. Please try again later.' });
+      return;
+    }
+
+    const parsed = birthdayInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Please enter a valid birthday.' });
+      return;
+    }
+
+    try {
+      const guild = await findGuildBySubmissionSlug(slug);
+      if (!guild) {
+        res.status(404).json({ error: 'This birthday submission link is invalid or disabled.' });
+        return;
+      }
+
+      const tzOffset = parsed.data.timezone
+        ? parseTimezoneOffset(parsed.data.timezone)?.offsetMinutes ?? guild.defaultTimezoneOffset
+        : parsed.data.timezoneOffset ?? guild.defaultTimezoneOffset;
+
+      const formattedDate = formatBirthdayDisplay(
+        parsed.data.birthMonth,
+        parsed.data.birthDay,
+        parsed.data.birthYear
+      );
+
+      if (guild.requireApproval) {
+        const queued = await createBirthdaySubmission({
+          guildConfigId: guild.id,
+          username: parsed.data.username,
+          discordUserId: parsed.data.discordUserId || null,
+          birthMonth: parsed.data.birthMonth,
+          birthDay: parsed.data.birthDay,
+          birthYear: parsed.data.birthYear ?? null,
+          timezoneOffset: tzOffset,
+          notes: parsed.data.notes ?? null,
+        });
+
+        await logger.info(
+          'api',
+          'web_submission_queued',
+          `Queued member birthday submission for ${queued.username} pending admin approval`,
+          { ownerUid: guild.ownerUid, metadata: { guildConfigId: guild.id, submissionId: queued.id } }
+        );
+
+        res.status(201).json({
+          status: 'pending_approval',
+          message: `Thanks, @${queued.username}! Your birthday (${formattedDate}) was sent to the ${guild.guildName} admins for quick approval.`,
+        });
+        return;
+      }
+
+      const saved = await upsertBirthday(guild.ownerUid, {
+        guildConfigId: guild.id,
+        username: parsed.data.username,
+        discordUserId: parsed.data.discordUserId || null,
+        birthMonth: parsed.data.birthMonth,
+        birthDay: parsed.data.birthDay,
+        birthYear: parsed.data.birthYear ?? null,
+        timezoneOffset: tzOffset,
+        notes: parsed.data.notes ?? null,
+        source: 'web_form',
+      });
+
+      await logger.info(
+        'api',
+        'web_submission_saved',
+        `Saved member birthday for ${saved.username} via shareable web form`,
+        { ownerUid: guild.ownerUid, metadata: { guildConfigId: guild.id, birthdayId: saved.id } }
+      );
+
+      res.status(201).json({
+        status: 'scheduled',
+        message: `You're all set, @${saved.username}! Your birthday (${formattedDate}, ${saved.timezoneLabel}) is scheduled for ${guild.guildName}.`,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Unable to submit birthday.',
+      });
+    }
+  });
+
+  // Rotate a guild's shareable web submission link
+  app.post(
+    '/api/guilds/:guildConfigId/submission-link/rotate',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const guildConfigId = parsePositiveInt(String(req.params.guildConfigId));
+      if (!guildConfigId) {
+        res.status(400).json({ error: 'Invalid server identifier.' });
+        return;
+      }
+
+      try {
+        const updated = await rotateGuildSubmissionSlug(req.user!.uid, guildConfigId);
+        if (!updated) {
+          res.status(404).json({ error: 'Server configuration not found.' });
+          return;
+        }
+        await logger.info(
+          'api',
+          'submission_link_rotated',
+          `Rotated shareable submission link for ${updated.guildName}`,
+          { ownerUid: req.user!.uid, metadata: { guildConfigId: updated.id } }
+        );
+        res.json({ guild: updated });
+      } catch (error) {
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unable to rotate link.',
+        });
+      }
+    }
+  );
+
+  // Post interactive Discord Button + Modal birthday card to configured channel
+  app.post(
+    '/api/guilds/:guildConfigId/discord-panel',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const guildConfigId = parsePositiveInt(String(req.params.guildConfigId));
+      if (!guildConfigId) {
+        res.status(400).json({ error: 'Invalid server identifier.' });
+        return;
+      }
+
+      try {
+        const guild = await getGuildForOwner(req.user!.uid, guildConfigId);
+        if (!guild) {
+          res.status(404).json({ error: 'Server configuration not found.' });
+          return;
+        }
+
+        const channelId =
+          typeof req.body?.channelId === 'string' && req.body.channelId.trim()
+            ? req.body.channelId.trim()
+            : undefined;
+        const origin =
+          typeof req.body?.webSubmitUrl === 'string' && /^https?:\/\//i.test(req.body.webSubmitUrl)
+            ? req.body.webSubmitUrl.trim()
+            : undefined;
+
+        const posted = await postBirthdayPanelToChannel(guild, {
+          channelId,
+          webSubmitUrl: origin,
+        });
+
+        res.json({ posted });
+      } catch (error) {
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unable to post Discord birthday card.',
+        });
+      }
+    }
+  );
+
+  // Test the Discord native popup modal handler directly from the dashboard
+  app.post(
+    '/api/guilds/:guildConfigId/discord-modal-test',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const guildConfigId = parsePositiveInt(String(req.params.guildConfigId));
+      if (!guildConfigId) {
+        res.status(400).json({ error: 'Invalid server identifier.' });
+        return;
+      }
+
+      const parsed = discordModalTestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid modal fields.' });
+        return;
+      }
+
+      try {
+        const guild = await getGuildForOwner(req.user!.uid, guildConfigId);
+        if (!guild) {
+          res.status(404).json({ error: 'Server configuration not found.' });
+          return;
+        }
+
+        const result = await processDiscordModalSubmission(guild, parsed.data);
+        res.status(result.ok ? 200 : 400).json({ result });
+      } catch (error) {
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unable to test Discord modal submission.',
+        });
+      }
+    }
+  );
+
+  // List web form submissions awaiting admin review
+  app.get(
+    '/api/guilds/:guildConfigId/submissions',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const guildConfigId = parsePositiveInt(String(req.params.guildConfigId));
+      if (!guildConfigId) {
+        res.status(400).json({ error: 'Invalid server identifier.' });
+        return;
+      }
+
+      try {
+        const guild = await getGuildForOwner(req.user!.uid, guildConfigId);
+        if (!guild) {
+          res.status(404).json({ error: 'Server configuration not found.' });
+          return;
+        }
+
+        const statusParam =
+          req.query.status === 'pending' ||
+          req.query.status === 'approved' ||
+          req.query.status === 'rejected'
+            ? req.query.status
+            : undefined;
+
+        const submissions = await listSubmissionsForGuild(guild.id, statusParam);
+        res.json({ submissions });
+      } catch (error) {
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unable to load member submissions.',
+        });
+      }
+    }
+  );
+
+  // Approve or reject a pending member submission
+  app.post(
+    '/api/guilds/:guildConfigId/submissions/:submissionId/review',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const guildConfigId = parsePositiveInt(String(req.params.guildConfigId));
+      const submissionId = parsePositiveInt(String(req.params.submissionId));
+      if (!guildConfigId || !submissionId) {
+        res.status(400).json({ error: 'Invalid identifier.' });
+        return;
+      }
+
+      const parsed = reviewSubmissionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
+        return;
+      }
+
+      try {
+        const guild = await getGuildForOwner(req.user!.uid, guildConfigId);
+        if (!guild) {
+          res.status(404).json({ error: 'Server configuration not found.' });
+          return;
+        }
+
+        const reviewed = await reviewBirthdaySubmission(
+          req.user!.uid,
+          guild.id,
+          submissionId,
+          parsed.data.decision
+        );
+        if (!reviewed) {
+          res.status(404).json({ error: 'Submission not found.' });
+          return;
+        }
+
+        await logger.info(
+          'api',
+          `submission_${parsed.data.decision}d`,
+          `${parsed.data.decision === 'approve' ? 'Approved' : 'Rejected'} birthday submission for ${reviewed.submission.username}`,
+          { ownerUid: req.user!.uid, metadata: { guildConfigId: guild.id, submissionId } }
+        );
+
+        res.json(reviewed);
+      } catch (error) {
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unable to review submission.',
         });
       }
     }

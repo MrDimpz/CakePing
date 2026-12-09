@@ -29,6 +29,9 @@ export interface GuildConfig {
   upcomingTemplate: string;
   mentionEveryone: boolean;
   isActive: boolean;
+  submissionSlug: string | null;
+  submissionEnabled: boolean;
+  requireApproval: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,7 +62,7 @@ export interface BirthdayEntry {
   timezoneOffset: number;
   timezoneLabel: string;
   notes: string | null;
-  source: 'dashboard' | 'slash_command' | 'bulk_import' | string;
+  source: 'dashboard' | 'slash_command' | 'bulk_import' | 'web_form' | 'discord_modal' | string;
   lastNotifiedUpcomingYear: number | null;
   lastNotifiedDayOfYear: number | null;
   createdAt: string;
@@ -174,4 +177,29 @@ export interface DiscordBotInfo {
   configured: boolean;
   connected: boolean;
   botTag: string | null;
+}
+
+export interface BirthdaySubmission {
+  id: number;
+  guildConfigId: number;
+  discordUserId: string | null;
+  username: string;
+  normalizedUsername: string;
+  birthMonth: number;
+  birthDay: number;
+  birthYear: number | null;
+  timezoneOffset: number;
+  timezoneLabel: string;
+  notes: string | null;
+  status: 'pending' | 'approved' | 'rejected' | string;
+  submittedAt: string;
+  reviewedAt: string | null;
+}
+
+export interface PublicSubmissionMeta {
+  guildName: string;
+  defaultTimezoneOffset: number;
+  defaultTimezoneLabel: string;
+  requireApproval: boolean;
+  timezones: TimezoneOption[];
 }

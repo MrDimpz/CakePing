@@ -1,11 +1,19 @@
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   Client,
   EmbedBuilder,
   GatewayIntentBits,
+  ModalBuilder,
   REST,
   Routes,
   SlashCommandBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
+  type ModalSubmitInteraction,
   type TextBasedChannel,
 } from 'discord.js';
 import type { GuildConfigRecord } from '../db/schema.ts';
@@ -108,7 +116,19 @@ export const SLASH_COMMAND_SPECS: SlashCommandSpec[] = [
     example: '/birthday check',
     options: [],
   },
+  {
+    command: '/birthday',
+    subcommand: 'panel',
+    syntax: '/birthday panel',
+    description: 'Post a pinned-ready Discord card with an "Add / Update My Birthday" button and popup form.',
+    example: '/birthday panel',
+    options: [],
+  },
 ];
+
+export const DISCORD_BUTTON_OPEN_MODAL = 'cakeping:open_birthday_modal';
+export const DISCORD_BUTTON_REMOVE_SELF = 'cakeping:remove_my_birthday';
+export const DISCORD_MODAL_SUBMIT_ID = 'cakeping:birthday_modal_submit';
 
 export interface ParsedSlashInvocation {
   subcommand: string;
@@ -455,12 +475,36 @@ export async function executeSlashCommand(
         };
       }
 
+      case 'panel': {
+        const posted = await postBirthdayPanelToChannel(guild, {});
+        return {
+          ok: posted.status !== 'failed',
+          subcommand: 'panel',
+          title:
+            posted.status === 'sent'
+              ? 'Interactive Birthday Card Posted'
+              : posted.status === 'simulated'
+                ? 'Interactive Birthday Card Ready'
+                : 'Failed to Post Birthday Card',
+          reply:
+            posted.status === 'sent'
+              ? `Posted the interactive "Add / Update My Birthday" button card to ${posted.channelName}.`
+              : posted.status === 'simulated'
+                ? `Preview mode: once DISCORD_BOT_TOKEN is connected, this posts an interactive button + popup modal card into ${posted.channelName}.`
+                : posted.errorMessage || 'Could not post panel to Discord channel.',
+          fields: [
+            { name: 'Target Channel', value: posted.channelName },
+            { name: 'Button Action', value: 'Add / Update My Birthday (Opens Popup Modal)' },
+          ],
+        };
+      }
+
       default:
         return {
           ok: true,
           subcommand: 'help',
           title: 'CakePing Slash Commands',
-          reply: 'Available subcommands: set, upcoming, list, remove, channel, import, check.',
+          reply: 'Available subcommands: set, upcoming, list, remove, channel, import, check, panel.',
           fields: SLASH_COMMAND_SPECS.map((s) => ({
             name: `/birthday ${s.subcommand}`,
             value: s.description,
@@ -544,6 +588,11 @@ function buildDiscordSlashCommandsPayload() {
     )
     .addSubcommand((sub) =>
       sub.setName('check').setDescription('Trigger an immediate timezone-aware birthday notification check')
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('panel')
+        .setDescription('Post an interactive birthday button card so members can use a popup form')
     );
 
   return [birthdayCommand.toJSON()];
@@ -603,6 +652,291 @@ export async function sendDiscordChannelMessage(params: {
   }
 }
 
+export interface ModalSubmissionInput {
+  username: string;
+  discordUserId?: string | null;
+  dateInput: string;
+  timezoneInput?: string | null;
+  notes?: string | null;
+}
+
+export interface ModalSubmissionResult {
+  ok: boolean;
+  title: string;
+  message: string;
+  savedUsername?: string;
+  formattedDate?: string;
+  timezoneLabel?: string;
+}
+
+/**
+ * Shared validation and persistence handler for both live Discord popup modals
+ * and the admin dashboard's interactive Discord modal tester.
+ */
+export async function processDiscordModalSubmission(
+  guild: GuildConfigRecord,
+  input: ModalSubmissionInput
+): Promise<ModalSubmissionResult> {
+  const startMs = Date.now();
+  const parsedDate = parseFlexibleDate(input.dateInput);
+  if (!parsedDate) {
+    return {
+      ok: false,
+      title: 'Invalid Birthday Date',
+      message: `Could not understand "${input.dateInput}". Please enter YYYY-MM-DD (e.g. 1998-04-15), MM-DD (e.g. 04-15), or "Nov 28".`,
+    };
+  }
+
+  const tzText = input.timezoneInput?.trim();
+  const parsedTz = tzText ? parseTimezoneOffset(tzText) : null;
+  if (tzText && !parsedTz) {
+    return {
+      ok: false,
+      title: 'Unrecognized Time Zone',
+      message: `Could not parse time zone "${tzText}". Try UTC-05:00, UTC+05:30, EST, PST, CET, IST, or JST.`,
+    };
+  }
+
+  const saved = await upsertBirthday(guild.ownerUid, {
+    guildConfigId: guild.id,
+    username: input.username,
+    discordUserId: input.discordUserId ?? null,
+    birthMonth: parsedDate.month,
+    birthDay: parsedDate.day,
+    birthYear: parsedDate.year,
+    timezoneOffset: parsedTz?.offsetMinutes ?? guild.defaultTimezoneOffset,
+    notes: input.notes?.trim() || null,
+    source: 'discord_modal',
+  });
+
+  const formattedDate = formatBirthdayDisplay(saved.birthMonth, saved.birthDay, saved.birthYear);
+  await logger.info(
+    'discord_bot',
+    'discord_modal_saved',
+    `Saved birthday for ${saved.username} via Discord popup form`,
+    {
+      ownerUid: guild.ownerUid,
+      durationMs: Date.now() - startMs,
+      metadata: { guildConfigId: guild.id, timezone: saved.timezoneLabel },
+    }
+  );
+
+  return {
+    ok: true,
+    title: 'Birthday Saved',
+    message: `Your birthday (${formattedDate}, ${saved.timezoneLabel}) is now scheduled in ${guild.guildName} (${guild.notificationChannelName}).`,
+    savedUsername: saved.username,
+    formattedDate,
+    timezoneLabel: saved.timezoneLabel,
+  };
+}
+
+export async function postBirthdayPanelToChannel(
+  guild: GuildConfigRecord,
+  options: { channelId?: string; webSubmitUrl?: string } = {}
+): Promise<{
+  status: 'sent' | 'simulated' | 'failed';
+  channelId: string;
+  channelName: string;
+  errorMessage?: string;
+}> {
+  const targetChannelId = options.channelId?.trim() || guild.notificationChannelId;
+  const targetChannelName = guild.notificationChannelName;
+
+  if (!discordClient || !discordBotReady) {
+    await logger.info(
+      'discord_bot',
+      'panel_post_simulated',
+      `Simulated posting interactive birthday button card for ${guild.guildName}`,
+      { ownerUid: guild.ownerUid, metadata: { guildConfigId: guild.id, channelId: targetChannelId } }
+    );
+    return {
+      status: 'simulated',
+      channelId: targetChannelId,
+      channelName: targetChannelName,
+    };
+  }
+
+  try {
+    const channel = await discordClient.channels.fetch(targetChannelId);
+    if (!channel || !channel.isTextBased()) {
+      return {
+        status: 'failed',
+        channelId: targetChannelId,
+        channelName: targetChannelName,
+        errorMessage: `Discord channel ${targetChannelId} was not found or is not a text channel.`,
+      };
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle(`${guild.guildName} · Server Birthdays`)
+      .setDescription(
+        'Click **Add / Update My Birthday** below to open a quick popup form—no slash commands needed. You can optionally include your birth year and local time zone so reminders arrive on your exact calendar day.'
+      )
+      .setColor(0x4f46e5)
+      .setFooter({ text: 'CakePing · Pin this message so new members can add their birthday anytime' });
+
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(DISCORD_BUTTON_OPEN_MODAL)
+        .setLabel('Add / Update My Birthday')
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId(DISCORD_BUTTON_REMOVE_SELF)
+        .setLabel('Remove My Birthday')
+        .setStyle(ButtonStyle.Secondary)
+    );
+
+    if (
+      guild.submissionEnabled &&
+      options.webSubmitUrl &&
+      /^https?:\/\//i.test(options.webSubmitUrl)
+    ) {
+      row.addComponents(
+        new ButtonBuilder()
+          .setLabel('Open Web Form')
+          .setStyle(ButtonStyle.Link)
+          .setURL(options.webSubmitUrl)
+      );
+    }
+
+    await (channel as TextBasedChannel & { send: (opts: unknown) => Promise<unknown> }).send({
+      embeds: [embed],
+      components: [row],
+    });
+
+    await logger.info(
+      'discord_bot',
+      'panel_posted',
+      `Posted interactive birthday button card to ${targetChannelName}`,
+      { ownerUid: guild.ownerUid, metadata: { guildConfigId: guild.id, channelId: targetChannelId } }
+    );
+
+    return {
+      status: 'sent',
+      channelId: targetChannelId,
+      channelName: targetChannelName,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to post Discord birthday card';
+    await logger.error('discord_bot', 'panel_post_failed', msg, {
+      ownerUid: guild.ownerUid,
+      metadata: { guildConfigId: guild.id, channelId: targetChannelId },
+    });
+    return {
+      status: 'failed',
+      channelId: targetChannelId,
+      channelName: targetChannelName,
+      errorMessage: msg,
+    };
+  }
+}
+
+async function handleLiveButtonInteraction(interaction: ButtonInteraction): Promise<void> {
+  if (!interaction.guildId) {
+    await interaction.reply({ content: 'This button can only be used inside a Discord server.', ephemeral: true });
+    return;
+  }
+
+  const guildConfig = await findGuildByDiscordId(interaction.guildId);
+  if (!guildConfig) {
+    await interaction.reply({
+      content: `This server (${interaction.guildId}) is not linked in the CakePing dashboard yet.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  if (interaction.customId === DISCORD_BUTTON_OPEN_MODAL) {
+    const modal = new ModalBuilder()
+      .setCustomId(DISCORD_MODAL_SUBMIT_ID)
+      .setTitle('Add or Update Your Birthday');
+
+    const dateField = new TextInputBuilder()
+      .setCustomId('birth_date')
+      .setLabel('Birthday (YYYY-MM-DD, MM-DD, or Nov 28)')
+      .setStyle(TextInputStyle.Short)
+      .setPlaceholder('e.g. 1998-04-15 or Nov 28')
+      .setRequired(true)
+      .setMaxLength(32);
+
+    const tzField = new TextInputBuilder()
+      .setCustomId('timezone')
+      .setLabel('Time Zone Offset (Optional)')
+      .setStyle(TextInputStyle.Short)
+      .setPlaceholder(`Default: ${guildConfig.defaultTimezoneLabel} (e.g. EST, UTC+05:30, JST)`)
+      .setRequired(false)
+      .setMaxLength(24);
+
+    const notesField = new TextInputBuilder()
+      .setCustomId('notes')
+      .setLabel('Optional Note')
+      .setStyle(TextInputStyle.Short)
+      .setPlaceholder('e.g. Prefers morning greeting')
+      .setRequired(false)
+      .setMaxLength(160);
+
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(dateField),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(tzField),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(notesField)
+    );
+
+    await interaction.showModal(modal);
+    return;
+  }
+
+  if (interaction.customId === DISCORD_BUTTON_REMOVE_SELF) {
+    const removed = await deleteBirthdayByUsername(
+      guildConfig.ownerUid,
+      guildConfig.id,
+      interaction.user.username
+    );
+    await interaction.reply({
+      content: removed
+        ? 'Your birthday has been removed from this server’s schedule.'
+        : 'No scheduled birthday was found under your Discord username.',
+      ephemeral: true,
+    });
+  }
+}
+
+async function handleLiveModalSubmit(interaction: ModalSubmitInteraction): Promise<void> {
+  if (interaction.customId !== DISCORD_MODAL_SUBMIT_ID) return;
+  if (!interaction.guildId) {
+    await interaction.reply({ content: 'This form must be submitted from a Discord server.', ephemeral: true });
+    return;
+  }
+
+  const guildConfig = await findGuildByDiscordId(interaction.guildId);
+  if (!guildConfig) {
+    await interaction.reply({
+      content: `This server (${interaction.guildId}) is not linked in the CakePing dashboard yet.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const dateInput = interaction.fields.getTextInputValue('birth_date');
+  const timezoneInput = interaction.fields.getTextInputValue('timezone');
+  const notes = interaction.fields.getTextInputValue('notes');
+
+  const result = await processDiscordModalSubmission(guildConfig, {
+    username: interaction.user.username,
+    discordUserId: interaction.user.id,
+    dateInput,
+    timezoneInput,
+    notes,
+  });
+
+  const embed = new EmbedBuilder()
+    .setTitle(result.title)
+    .setDescription(result.message)
+    .setColor(result.ok ? 0x16a34a : 0xdc2626);
+
+  await interaction.reply({ embeds: [embed], ephemeral: true });
+}
+
 async function handleLiveDiscordInteraction(interaction: ChatInputCommandInteraction): Promise<void> {
   if (interaction.commandName !== 'birthday') return;
   if (!interaction.guildId) {
@@ -620,6 +954,26 @@ async function handleLiveDiscordInteraction(interaction: ChatInputCommandInterac
   }
 
   const subcommand = interaction.options.getSubcommand();
+  if (subcommand === 'panel') {
+    const appUrl = process.env.APP_URL?.trim().replace(/\/$/, '');
+    const webSubmitUrl =
+      appUrl && guildConfig.submissionSlug && guildConfig.submissionEnabled
+        ? `${appUrl}/submit/${guildConfig.submissionSlug}`
+        : undefined;
+    const posted = await postBirthdayPanelToChannel(guildConfig, {
+      channelId: interaction.channelId,
+      webSubmitUrl,
+    });
+    await interaction.reply({
+      content:
+        posted.status === 'sent'
+          ? 'Posted the interactive birthday card above! Tip: pin it so server members can add or update their birthday anytime.'
+          : posted.errorMessage || 'Unable to post birthday card in this channel.',
+      ephemeral: true,
+    });
+    return;
+  }
+
   const args: Record<string, string> = {};
 
   if (subcommand === 'set') {
@@ -692,15 +1046,27 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
     });
 
     client.on('interactionCreate', async (interaction) => {
-      if (!interaction.isChatInputCommand()) return;
       try {
-        await handleLiveDiscordInteraction(interaction);
+        if (interaction.isChatInputCommand()) {
+          await handleLiveDiscordInteraction(interaction);
+        } else if (interaction.isButton()) {
+          await handleLiveButtonInteraction(interaction);
+        } else if (interaction.isModalSubmit()) {
+          await handleLiveModalSubmit(interaction);
+        }
       } catch (err) {
         await logger.error('discord_bot', 'interaction_failed', 'Failed to handle Discord interaction', {
           metadata: { error: err },
         });
-        if (!interaction.replied && !interaction.deferred) {
-          await interaction.reply({ content: 'An internal error occurred while processing this command.', ephemeral: true });
+        if (
+          (interaction.isChatInputCommand() || interaction.isButton() || interaction.isModalSubmit()) &&
+          !interaction.replied &&
+          !interaction.deferred
+        ) {
+          await interaction.reply({
+            content: 'An internal error occurred while processing this interaction.',
+            ephemeral: true,
+          });
         }
       }
     });

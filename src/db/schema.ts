@@ -46,12 +46,16 @@ export const guildConfigs = pgTable(
       .default('Upcoming birthday alert: {username} celebrates in {days} day(s) on {date}.'),
     mentionEveryone: boolean('mention_everyone').notNull().default(false),
     isActive: boolean('is_active').notNull().default(true),
+    submissionSlug: text('submission_slug'),
+    submissionEnabled: boolean('submission_enabled').notNull().default(true),
+    requireApproval: boolean('require_approval').notNull().default(false),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex('guild_configs_owner_guild_idx').on(table.ownerUid, table.guildId),
     index('guild_configs_guild_id_idx').on(table.guildId),
+    index('guild_configs_submission_slug_idx').on(table.submissionSlug),
   ]
 );
 
@@ -80,6 +84,31 @@ export const birthdays = pgTable(
   (table) => [
     uniqueIndex('birthdays_guild_user_idx').on(table.guildConfigId, table.normalizedUsername),
     index('birthdays_guild_month_day_idx').on(table.guildConfigId, table.birthMonth, table.birthDay),
+  ]
+);
+
+export const birthdaySubmissions = pgTable(
+  'birthday_submissions',
+  {
+    id: serial('id').primaryKey(),
+    guildConfigId: integer('guild_config_id')
+      .notNull()
+      .references(() => guildConfigs.id, { onDelete: 'cascade' }),
+    discordUserId: text('discord_user_id'),
+    username: text('username').notNull(),
+    normalizedUsername: text('normalized_username').notNull(),
+    birthMonth: integer('birth_month').notNull(),
+    birthDay: integer('birth_day').notNull(),
+    birthYear: integer('birth_year'),
+    timezoneOffset: integer('timezone_offset').notNull().default(0),
+    timezoneLabel: text('timezone_label').notNull().default('UTC+00:00'),
+    notes: text('notes'),
+    status: text('status').notNull().default('pending'),
+    submittedAt: timestamp('submitted_at').defaultNow().notNull(),
+    reviewedAt: timestamp('reviewed_at'),
+  },
+  (table) => [
+    index('birthday_submissions_guild_status_idx').on(table.guildConfigId, table.status),
   ]
 );
 
@@ -135,6 +164,7 @@ export const guildConfigsRelations = relations(guildConfigs, ({ one, many }) => 
     references: [users.uid],
   }),
   birthdays: many(birthdays),
+  submissions: many(birthdaySubmissions),
   deliveries: many(notificationDeliveries),
 }));
 
@@ -144,6 +174,13 @@ export const birthdaysRelations = relations(birthdays, ({ one, many }) => ({
     references: [guildConfigs.id],
   }),
   deliveries: many(notificationDeliveries),
+}));
+
+export const birthdaySubmissionsRelations = relations(birthdaySubmissions, ({ one }) => ({
+  guildConfig: one(guildConfigs, {
+    fields: [birthdaySubmissions.guildConfigId],
+    references: [guildConfigs.id],
+  }),
 }));
 
 export const notificationDeliveriesRelations = relations(notificationDeliveries, ({ one }) => ({
@@ -160,5 +197,6 @@ export const notificationDeliveriesRelations = relations(notificationDeliveries,
 export type UserRecord = typeof users.$inferSelect;
 export type GuildConfigRecord = typeof guildConfigs.$inferSelect;
 export type BirthdayRecord = typeof birthdays.$inferSelect;
+export type BirthdaySubmissionRecord = typeof birthdaySubmissions.$inferSelect;
 export type NotificationDeliveryRecord = typeof notificationDeliveries.$inferSelect;
 export type ServiceLogRecord = typeof serviceLogs.$inferSelect;

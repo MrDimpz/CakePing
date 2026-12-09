@@ -11,12 +11,15 @@ import {
   Plus,
   Shield,
   Terminal,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SignInView } from './components/SignInView';
 import { ScheduleView } from './components/ScheduleView';
 import { CollateView } from './components/CollateView';
+import { MemberIntakeView } from './components/MemberIntakeView';
+import { PublicSubmitView } from './components/PublicSubmitView';
 import { ChannelsView } from './components/ChannelsView';
 import { SlashCommandsView } from './components/SlashCommandsView';
 import { LogsView } from './components/LogsView';
@@ -24,6 +27,7 @@ import { SessionSetupView } from './components/SessionSetupView';
 import { AddServerModal } from './components/SettingsModal';
 import type {
   BirthdayEntry,
+  BirthdaySubmission,
   CollationPreview,
   DiscordBotInfo,
   GuildConfig,
@@ -36,11 +40,19 @@ import type {
   TimezoneOption,
 } from './types/api';
 
-type NavSection = 'schedule' | 'collate' | 'channels' | 'commands' | 'logs' | 'session';
+type NavSection =
+  | 'schedule'
+  | 'collate'
+  | 'intake'
+  | 'channels'
+  | 'commands'
+  | 'logs'
+  | 'session';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Calendar }> = [
   { id: 'schedule', label: 'Birthday Schedule', icon: Calendar },
   { id: 'collate', label: 'Collate & Import', icon: Layers },
+  { id: 'intake', label: 'Member Forms', icon: UserPlus },
   { id: 'channels', label: 'Channels & Alerts', icon: Bell },
   { id: 'commands', label: 'Slash Commands', icon: Terminal },
   { id: 'logs', label: 'Service Logs', icon: FileText },
@@ -74,6 +86,10 @@ function DashboardShell() {
 
   const [deliveries, setDeliveries] = useState<NotificationDelivery[]>([]);
   const [loadingDeliveries, setLoadingDeliveries] = useState(false);
+
+  const [submissions, setSubmissions] = useState<BirthdaySubmission[]>([]);
+  const [loadingSubmissions, setLoadingSubmissions] = useState(false);
+  const [previewSubmitSlug, setPreviewSubmitSlug] = useState<string | null>(null);
 
   const [logs, setLogs] = useState<ServiceLogEntry[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
@@ -171,6 +187,23 @@ function DashboardShell() {
     [apiFetch, showToast]
   );
 
+  const loadSubmissions = useCallback(
+    async (guildId: number) => {
+      setLoadingSubmissions(true);
+      try {
+        const res = await apiFetch<{ submissions: BirthdaySubmission[] }>(
+          `/api/guilds/${guildId}/submissions`
+        );
+        setSubmissions(res.submissions);
+      } catch (err) {
+        showToast('error', err instanceof Error ? err.message : 'Unable to load member submissions.');
+      } finally {
+        setLoadingSubmissions(false);
+      }
+    },
+    [apiFetch, showToast]
+  );
+
   const loadLogs = useCallback(async () => {
     if (!user) return;
     setLoadingLogs(true);
@@ -192,7 +225,8 @@ function DashboardShell() {
     if (!user || !activeGuild) return;
     void loadGuildBirthdays(activeGuild.id);
     void loadDeliveries(activeGuild.id);
-  }, [user, activeGuild?.id, loadGuildBirthdays, loadDeliveries]);
+    void loadSubmissions(activeGuild.id);
+  }, [user, activeGuild?.id, loadGuildBirthdays, loadDeliveries, loadSubmissions]);
 
   useEffect(() => {
     if (!user || activeNav !== 'logs') return;
@@ -209,6 +243,21 @@ function DashboardShell() {
 
   if (!user) {
     return <SignInView />;
+  }
+
+  if (previewSubmitSlug) {
+    return (
+      <PublicSubmitView
+        slug={previewSubmitSlug}
+        onExitPreview={() => {
+          setPreviewSubmitSlug(null);
+          if (activeGuild) {
+            void loadGuildBirthdays(activeGuild.id);
+            void loadSubmissions(activeGuild.id);
+          }
+        }}
+      />
+    );
   }
 
   const handleSaveBirthday = async (
@@ -360,6 +409,64 @@ function DashboardShell() {
     return res.result;
   };
 
+  const handleRotateSlug = async () => {
+    if (!activeGuild) return;
+    const res = await apiFetch<{ guild: GuildConfig }>(
+      `/api/guilds/${activeGuild.id}/submission-link/rotate`,
+      { method: 'POST' }
+    );
+    setGuilds((prev) => prev.map((g) => (g.id === res.guild.id ? res.guild : g)));
+    showToast('success', 'Generated a new shareable form link. The previous link is now invalid.');
+  };
+
+  const handlePostDiscordPanel = async (channelId?: string, webSubmitUrl?: string) => {
+    if (!activeGuild) throw new Error('No active server selected.');
+    const res = await apiFetch<{
+      posted: { status: 'sent' | 'simulated' | 'failed'; channelName: string; errorMessage?: string };
+    }>(`/api/guilds/${activeGuild.id}/discord-panel`, {
+      method: 'POST',
+      body: JSON.stringify({ channelId, webSubmitUrl }),
+    });
+    return res.posted;
+  };
+
+  const handleTestDiscordModal = async (payload: {
+    username: string;
+    dateInput: string;
+    timezoneInput?: string;
+    notes?: string;
+  }) => {
+    if (!activeGuild) throw new Error('No active server selected.');
+    const res = await apiFetch<{ result: { ok: boolean; title: string; message: string } }>(
+      `/api/guilds/${activeGuild.id}/discord-modal-test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+    if (res.result.ok) {
+      await loadGuildBirthdays(activeGuild.id);
+      showToast('success', res.result.message);
+    }
+    return res.result;
+  };
+
+  const handleReviewSubmission = async (submissionId: number, decision: 'approve' | 'reject') => {
+    if (!activeGuild) return;
+    await apiFetch(`/api/guilds/${activeGuild.id}/submissions/${submissionId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    });
+    await Promise.all([loadGuildBirthdays(activeGuild.id), loadSubmissions(activeGuild.id)]);
+    showToast(
+      'success',
+      decision === 'approve'
+        ? 'Approved submission and added member to the birthday schedule.'
+        : 'Rejected pending member submission.'
+    );
+  };
+
+  const pendingSubmissionCount = submissions.filter((s) => s.status === 'pending').length;
   const activeNavLabel = NAV_ITEMS.find((item) => item.id === activeNav)?.label ?? 'Dashboard';
 
   const sidebarContent = (
@@ -429,7 +536,12 @@ function DashboardShell() {
               }`}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{item.label}</span>
+              <span className="truncate">
+                {item.label}
+                {item.id === 'intake' && pendingSubmissionCount > 0
+                  ? ` · ${pendingSubmissionCount}`
+                  : ''}
+              </span>
             </button>
           );
         })}
@@ -580,6 +692,22 @@ function DashboardShell() {
                 />
               )}
 
+              {activeNav === 'intake' && (
+                <MemberIntakeView
+                  key={activeGuild.id}
+                  guild={activeGuild}
+                  discordBot={discordBot}
+                  submissions={submissions}
+                  loadingSubmissions={loadingSubmissions}
+                  onUpdateGuild={handleUpdateGuild}
+                  onRotateSlug={handleRotateSlug}
+                  onPostDiscordPanel={handlePostDiscordPanel}
+                  onTestDiscordModal={handleTestDiscordModal}
+                  onReviewSubmission={handleReviewSubmission}
+                  onOpenWebFormPreview={(slug) => setPreviewSubmitSlug(slug)}
+                />
+              )}
+
               {activeNav === 'channels' && (
                 <ChannelsView
                   guild={activeGuild}
@@ -629,7 +757,28 @@ function DashboardShell() {
   );
 }
 
+function extractPublicSubmitSlug(pathname: string): string | null {
+  const match = pathname.match(/^\/submit\/([A-Za-z0-9_-]+)\/?$/);
+  return match ? match[1] : null;
+}
+
 export default function App() {
+  const [publicSlug, setPublicSlug] = useState<string | null>(() =>
+    extractPublicSubmitSlug(window.location.pathname)
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPublicSlug(extractPublicSubmitSlug(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  if (publicSlug) {
+    return <PublicSubmitView slug={publicSlug} />;
+  }
+
   return (
     <AuthProvider>
       <DashboardShell />
