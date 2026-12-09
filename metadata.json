@@ -1,0 +1,6 @@
+{
+  "name": "CakePing",
+  "description": "Discord birthday bot and admin dashboard with timezone-aware notifications, bulk member date collation, slash command management, PostgreSQL persistence, and Redis caching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
